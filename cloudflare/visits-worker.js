@@ -743,12 +743,10 @@ function dashboard() {
       }, c => (c.lat != null ? [c.lat, c.lon] : null));
 
     const q = $('q').value.trim().toLowerCase();
-    const list = q ? v.filter(r => [TYPES[r.kind], place(r), r.country, r.org, r.ip, r.path, source(r), device(r.ua)].join(' ').toLowerCase().includes(q)) : v;
-    pagedTable('recent', ['When', 'Type', 'Country', 'City / region', 'Network', 'IP', 'Page', 'Time', 'Scroll', 'From', 'Device'], list, r => {
+    const list = q ? v.filter(r => [place(r), r.country, r.org, r.ip, r.path, source(r), device(r.ua)].join(' ').toLowerCase().includes(q)) : v;
+    pagedTable('recent', ['When', 'Country', 'City / region', 'Network', 'IP', 'Page', 'Time', 'Scroll', 'From', 'Device'], list, r => {
       const x = r.pv && read.get(r.pv);
-      const type = el('span', 'ty ty-' + r.kind, TYPES[r.kind]);
-      if (r.sig) type.title = 'signals: ' + r.sig;
-      return [ago(r.ts), type, country(r.country), town(r), r.org, r.ip, r.path, timeCell(r, x), scrollCell(r, x), source(r), device(r.ua)];
+      return [ago(r.ts), country(r.country), town(r), r.org, r.ip, r.path, timeCell(r, x), scrollCell(r, x), source(r), device(r.ua)];
     }, r => (r.lat != null && r.lon != null ? [r.lat, r.lon] : null));
   }
 
