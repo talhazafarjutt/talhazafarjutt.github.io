@@ -68,7 +68,7 @@ function ensureSchema(db) {
     // sig: automation signals (see visitSignals) · events.human: bitmask of real-input evidence from the page
     for (const sql of ['ALTER TABLE visits ADD COLUMN lat REAL', 'ALTER TABLE visits ADD COLUMN lon REAL',
                        'ALTER TABLE visits ADD COLUMN pv TEXT', 'ALTER TABLE visits ADD COLUMN utm TEXT',
-                       'ALTER TABLE visits ADD COLUMN sig TEXT']) {
+                       'ALTER TABLE visits ADD COLUMN sig TEXT', 'ALTER TABLE visits ADD COLUMN seen INTEGER']) {
       try { await db.prepare(sql).run(); } catch (e) { if (!/duplicate column/i.test(String(e && e.message || e))) throw e; }
     }
     await db.prepare('CREATE TABLE IF NOT EXISTS logins (ip TEXT NOT NULL, ts INTEGER NOT NULL)').run();
@@ -93,7 +93,7 @@ async function logVisit(request, env) {
   const cut = (v, n) => String(v || '').slice(0, n);
   const num = v => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : null);
   await env.DB.prepare(
-    'INSERT INTO visits (ts, ip, country, region, city, org, lat, lon, path, referrer, src, ua, pv, utm, sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    'INSERT INTO visits (ts, ip, country, region, city, org, lat, lon, path, referrer, src, ua, pv, utm, sig, seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
   ).bind(
     new Date().toISOString(),
     request.headers.get('CF-Connecting-IP'),
@@ -102,7 +102,8 @@ async function logVisit(request, env) {
     cut(data.path, 200), cut(data.ref, 300), cut(data.src, 60),
     cut(request.headers.get('User-Agent'), 300),
     pvId(data.pv), cut(data.utm, 60) || null,
-    visitSignals(request, data.auto) || null
+    visitSignals(request, data.auto) || null,
+    clampInt(data.seen, 0, 100)
   ).run();
   return new Response(null, { status: 204, headers: { 'Access-Control-Allow-Origin': SITE } });
 }
@@ -128,6 +129,7 @@ function visitSignals(request, auto) {
 }
 
 const pvId = v => String(v || '').replace(/[^a-z0-9]/gi, '').slice(0, 32) || null;
+const clampInt = (v, lo, hi) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : null; };
 
 /* ── event beacon: lead clicks, Calendly bookings, reading time ── */
 async function logEvent(request, env) {
@@ -138,7 +140,7 @@ async function logEvent(request, env) {
   if (!EVENT_TYPES.has(d.type)) return done;
   const cf = request.cf || {};
   const cut = (v, n) => String(v || '').slice(0, n);
-  const clamp = (v, lo, hi) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : null; };
+  const clamp = clampInt;
   const engage = d.type === 'engage';
   await env.DB.prepare(
     'INSERT INTO events (ts, pv, ip, country, city, org, path, type, label, secs, depth, human) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
@@ -248,13 +250,16 @@ async function sameSecret(a, b) {
 async function visits(env, url) {
   const days = Math.min(30, Math.max(1, parseInt(url.searchParams.get('days'), 10) || 7));
   const since = new Date(Date.now() - days * 864e5).toISOString();
-  const [visitRows, eventRows, messageRows] = await env.DB.batch([
-    env.DB.prepare('SELECT ts, ip, country, region, city, org, lat, lon, path, referrer, src, ua, pv, utm, sig FROM visits WHERE ts >= ? ORDER BY id DESC LIMIT 5000').bind(since),
-    env.DB.prepare('SELECT ts, pv, ip, country, city, org, path, type, label, secs, depth, human FROM events WHERE ts >= ? ORDER BY id DESC LIMIT 10000').bind(since),
+  const [visitRows, readRows, eventRows, messageRows] = await env.DB.batch([
+    env.DB.prepare('SELECT ts, ip, country, region, city, org, lat, lon, path, referrer, src, ua, pv, utm, sig, seen FROM visits WHERE ts >= ? ORDER BY id DESC LIMIT 5000').bind(since),
+    // reading reports: one row per page view. Each report is cumulative (time, depth and input bits only grow),
+    // so MAX of each column is the page view's final state even if its last report never arrived.
+    env.DB.prepare("SELECT 'engage' AS type, pv, MAX(ts) AS ts, MAX(secs) AS secs, MAX(depth) AS depth, MAX(human) AS human FROM events WHERE type = 'engage' AND pv IS NOT NULL AND ts >= ? GROUP BY pv").bind(since),
+    env.DB.prepare("SELECT ts, pv, ip, country, city, org, path, type, label FROM events WHERE type != 'engage' AND ts >= ? ORDER BY id DESC LIMIT 5000").bind(since),
     // messages are leads: always all of them (kept 180 days), whatever the range
     env.DB.prepare('SELECT ts, ip, country, city, org, page, name, email, company, message FROM messages ORDER BY id DESC LIMIT 1000'),
   ]);
-  return json({ days, rows: visitRows.results, events: eventRows.results, messages: messageRows.results });
+  return json({ days, rows: visitRows.results, events: [...readRows.results, ...eventRows.results], messages: messageRows.results });
 }
 
 /* ── responses ── */
@@ -329,6 +334,7 @@ main{padding:1.2rem 1.4rem 2rem;display:grid;gap:1rem}
 .lead-booked{color:var(--green);font-weight:700}
 .msg-text{white-space:pre-wrap;max-width:46ch;display:block}
 .ty{font:700 .7rem var(--mono);letter-spacing:.04em;white-space:nowrap}
+.dim{color:var(--dim);cursor:help;border-bottom:1px dotted rgba(255,255,255,.25)}
 .ty-human{color:var(--green)}.ty-unverified{color:var(--dim)}.ty-agent{color:#c4a1ff}.ty-bot{color:#ff6b81}.ty-likely{color:#f5b041}
 td a{color:var(--cyan)}
 #map{height:min(56vh,560px);background:#0b0d10}
@@ -382,7 +388,7 @@ td.n{text-align:right;font-family:var(--mono);color:var(--cyan);white-space:nowr
 <div class="card"><h2>Pages</h2><div class="scroll" id="t-page"></div></div>
 <div class="card"><h2>Came from</h2><div class="scroll" id="t-from"></div></div></section>
 <section class="card"><h2>Reading per page <span>active time = tab visible and the visitor moved in the last minute</span></h2><div class="scroll" id="t-read"></div></section>
-<section class="card"><h2>All visits <input id="q" type="search" placeholder="Filter: city, country, network, IP, page, source…" aria-label="Filter visits"></h2><div class="scroll paged" id="t-recent"></div><div class="pager" id="p-recent"></div></section>
+<section class="card"><h2>All visits <span>Time / Scroll: grey values are estimates — hover for what they mean</span><input id="q" type="search" placeholder="Filter: city, country, network, IP, page, source…" aria-label="Filter visits"></h2><div class="scroll paged" id="t-recent"></div><div class="pager" id="p-recent"></div></section>
 </main>
 <script src="${LEAFLET}/leaflet.min.js" integrity="${LEAFLET_JS_SRI}" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script src="/dash.js"></script></body></html>`;
@@ -460,8 +466,29 @@ function dashboard() {
   $('dark').addEventListener('change', () => $('map').classList.toggle('light', !$('dark').checked));
 
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-  const flag = cc => (cc && /^[A-Z]{2}$/i.test(cc) ? String.fromCodePoint(...[...cc.toUpperCase()].map(c => 127397 + c.charCodeAt(0))) : '');
-  const place = r => [r.city, r.region && r.region !== r.city ? r.region : '', r.country].filter(Boolean).join(', ');
+  const flag = cc => (cc && /^[A-Z]{2}$/i.test(cc) && !/^XX$/i.test(cc) ? String.fromCodePoint(...[...cc.toUpperCase()].map(c => 127397 + c.charCodeAt(0))) : '');
+  // full country names from the browser's own locale data (no library); Cloudflare's special codes by hand
+  const regionNames = (() => { try { return new Intl.DisplayNames(['en'], { type: 'region' }); } catch { return null; } })();
+  const SPECIAL_CC = { T1: 'Tor network', XX: 'Unknown country', EU: 'European Union' };
+  const countryName = cc => {
+    if (!cc) return '';
+    const c = String(cc).toUpperCase();
+    if (SPECIAL_CC[c]) return SPECIAL_CC[c];
+    try { return (regionNames && regionNames.of(c)) || c; } catch { return c; }
+  };
+  const country = cc => (cc ? (flag(cc) + ' ' + countryName(cc)).trim() : '');
+  const town = r => [r.city, r.region && r.region !== r.city ? r.region : ''].filter(Boolean).join(', ');
+  const place = r => [town(r), countryName(r.country)].filter(Boolean).join(', ');
+  const dim = (text, why) => { const e = el('span', 'dim', text); e.title = why; return e; };
+  // Time / Scroll for one visit. x = its reading report (if any). Visits logged by the current tracker carry
+  // `seen` and report at 10 s, so "no report" there means they left within 10 s; older ones could not say.
+  const timeCell = (r, x) => x ? (x.secs > 0 ? dur(x.secs) : dim('<5s', 'Moved or touched the page, then left within 5 seconds'))
+    : r.seen != null ? dim('<10s', 'Left within 10 seconds without moving the mouse, touching or typing')
+    : r.pv ? dim('no report', 'Logged by the older tracker, which only reported when the tab closed; the browser never sent it (closed abruptly, or left within 5 s)')
+    : dim('—', 'Logged before reading time was tracked');
+  const scrollCell = (r, x) => x ? Math.max(x.depth || 0, r.seen || 0) + '%'
+    : r.seen != null ? dim(r.seen + '%', 'First screen only: how much of the page was visible when it loaded; no scrolling was reported')
+    : dim('—', r.pv ? 'No report from this visit' : 'Logged before scroll depth was tracked');
   const host = ref => { try { const h = new URL(ref).hostname; return h === OWN ? '' : h.replace(/^www\./, ''); } catch { return ''; } };
   const aiName = r => {
     const h = host(r.referrer), u = String(r.utm || '').toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
@@ -553,7 +580,7 @@ function dashboard() {
 
   function popup(s) {
     const box = el('div', 'pop');
-    box.append(el('b', null, flag(s.country) + ' ' + (s.place || 'Unknown place')));
+    box.append(el('b', null, (flag(s.country) + ' ' + (s.place || 'Unknown place')).trim()));
     box.append(el('div', null, s.n + (s.n === 1 ? ' view' : ' views') + ' · ' + s.ips.size + (s.ips.size === 1 ? ' visitor' : ' visitors')));
     const orgs = [...s.orgs].sort((a, b) => b[1] - a[1]).slice(0, 4).map(o => o[0]).join(', ');
     if (orgs) box.append(el('div', 'muted', orgs));
@@ -653,7 +680,7 @@ function dashboard() {
     }
 
     top('t-org', 'Network', v, r => r.org);
-    top('t-country', 'Country', v, r => (r.country ? flag(r.country) + ' ' + r.country : null));
+    top('t-country', 'Country', v, r => (r.country ? country(r.country) + ' · ' + r.country.toUpperCase() : null));
     top('t-page', 'Page', v, r => r.path || '/');
     top('t-from', 'Source', v, source);
 
@@ -665,7 +692,7 @@ function dashboard() {
     }
     pagedTable('leads', ['When', 'Action', 'Detail', 'Page', 'Where', 'Network', 'IP'], leads, e => [
       ago(e.ts), e.type === 'booked' ? el('span', 'lead-booked', '✓ ' + ACTION.booked) : ACTION[e.type] || e.type,
-      e.label, e.path, (flag(e.country) + ' ' + [e.city, e.country].filter(Boolean).join(', ')).trim(), e.org, e.ip,
+      e.label, e.path, (flag(e.country) + ' ' + [e.city, countryName(e.country)].filter(Boolean).join(', ')).trim(), e.org, e.ip,
     ], e => byPv.get(e.pv) || byIp.get(e.ip) || null);
 
     const pages = new Map();
@@ -690,7 +717,7 @@ function dashboard() {
         mail.href = 'mailto:' + m.email + '?subject=' + encodeURIComponent('Re: your message on talhazafarjutt.github.io');
       }
       return [ago(m.ts), m.name, mail, m.company, el('span', 'msg-text', m.message), m.page,
-        (flag(m.country) + ' ' + [m.city, m.country].filter(Boolean).join(', ')).trim(), m.org];
+        (flag(m.country) + ' ' + [m.city, countryName(m.country)].filter(Boolean).join(', ')).trim(), m.org];
     }, m => byIp.get(m.ip) || null);
 
     // companies: organisation networks only (not home/mobile ISPs, clouds, relays/VPNs)
@@ -717,11 +744,11 @@ function dashboard() {
 
     const q = $('q').value.trim().toLowerCase();
     const list = q ? v.filter(r => [TYPES[r.kind], place(r), r.country, r.org, r.ip, r.path, source(r), device(r.ua)].join(' ').toLowerCase().includes(q)) : v;
-    pagedTable('recent', ['When', 'Type', 'Where', 'Network', 'IP', 'Page', 'Time', 'Scroll', 'From', 'Device'], list, r => {
+    pagedTable('recent', ['When', 'Type', 'Country', 'City / region', 'Network', 'IP', 'Page', 'Time', 'Scroll', 'From', 'Device'], list, r => {
       const x = r.pv && read.get(r.pv);
       const type = el('span', 'ty ty-' + r.kind, TYPES[r.kind]);
       if (r.sig) type.title = 'signals: ' + r.sig;
-      return [ago(r.ts), type, (flag(r.country) + ' ' + place(r)).trim(), r.org, r.ip, r.path, x ? dur(x.secs) : '', x ? x.depth + '%' : '', source(r), device(r.ua)];
+      return [ago(r.ts), type, country(r.country), town(r), r.org, r.ip, r.path, timeCell(r, x), scrollCell(r, x), source(r), device(r.ua)];
     }, r => (r.lat != null && r.lon != null ? [r.lat, r.lon] : null));
   }
 
